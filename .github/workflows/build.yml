@@ -929,6 +929,18 @@ jobs:
           if (-not (Test-Path "src\shared\utils\uwxCasino.js")) { throw "RC40: casino reporter missing." }
           Write-Host "RC40 applied: UWX $version"
 
+      - name: Apply Live Lyrics patch
+        shell: pwsh
+        working-directory: ${{ env.UWX_SOURCE }}
+        run: |
+          $patchFile = Join-Path $env:GITHUB_WORKSPACE "features\core\rc41-live-lyrics.patch"
+          $patchText = [System.IO.File]::ReadAllText($patchFile).Replace("`r`n", "`n")
+          [System.IO.File]::WriteAllText($patchFile, $patchText, [System.Text.UTF8Encoding]::new($false))
+          git apply --check --verbose $patchFile
+          if ($LASTEXITCODE -ne 0) { throw "Live Lyrics patch check failed." }
+          git apply --whitespace=nowarn $patchFile
+          if ($LASTEXITCODE -ne 0) { throw "Live Lyrics patch failed." }
+
       - name: Install dependencies and run UWX unit tests
         shell: pwsh
         working-directory: ${{ env.UWX_SOURCE }}
