@@ -1,9 +1,9 @@
 diff --git a/src/shared/utils/uwxLyrics.js b/src/shared/utils/uwxLyrics.js
 new file mode 100644
-index 0000000..4530633
+index 0000000..b832c59
 --- /dev/null
 +++ b/src/shared/utils/uwxLyrics.js
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,76 @@
 +/**
 + * Read line-timed LRC, including multiple timestamps on one line and the file offset.
 + * @param {string} source
@@ -41,12 +41,51 @@ index 0000000..4530633
 +    }
 +    return lower - 1;
 +}
++
++/**
++ * Look up the specific recording. Require duration to avoid syncing the wrong version.
++ * @param {{title: string, artist: string, durationSeconds: number}} media
++ * @param {AbortSignal} signal
++ */
++export async function lookupLyrics(media, signal) {
++    const title = media.title.trim();
++    const artist = media.artist.trim();
++    const duration = Math.round(media.durationSeconds);
++    const query = new URLSearchParams({ track_name: title, artist_name: artist });
++    const response = await fetch(`https://lrclib.net/api/search?${query}`, {
++        credentials: 'omit',
++        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)])
++    });
++    if (response.status === 404) return null;
++    if (!response.ok) throw new Error(`LRCLIB lookup failed (${response.status})`);
++
++    const records = await response.json();
++    const normalize = (text) => String(text ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
++    const candidates = records.filter((record) =>
++        normalize(record.trackName) === normalize(title) &&
++        normalize(record.artistName) === normalize(artist) &&
++        Number.isFinite(record.duration) &&
++        Math.abs(record.duration - duration) <= 2
++    );
++    candidates.sort((left, right) =>
++        Math.abs(left.duration - duration) - Math.abs(right.duration - duration) ||
++        Number(Boolean(right.syncedLyrics)) - Number(Boolean(left.syncedLyrics))
++    );
++    const match = candidates[0];
++    if (!match) return null;
++
++    if (match.instrumental) return { instrumental: true, cues: [], plainLyrics: '', delayMs: 0 };
++    const cues = parseLrc(typeof match.syncedLyrics === 'string' ? match.syncedLyrics : '');
++    const plainLyrics = typeof match.plainLyrics === 'string' ? match.plainLyrics.trim() : '';
++    if (!cues.some((cue) => cue.text) && !plainLyrics) return null;
++    return { cues: cues.some((cue) => cue.text) ? cues : [], plainLyrics, delayMs: 0 };
++}
 diff --git a/src/views/UnderWeb/UwxLiveLyrics.vue b/src/views/UnderWeb/UwxLiveLyrics.vue
 new file mode 100644
-index 0000000..3c6fcac
+index 0000000..fe55078
 --- /dev/null
 +++ b/src/views/UnderWeb/UwxLiveLyrics.vue
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,142 @@
 +<template>
 +    <details class="rounded-md border p-3" @toggle="open = $event.target.open">
 +        <summary class="cursor-pointer text-sm font-semibold">Live Lyrics</summary>
@@ -58,7 +97,7 @@ index 0000000..3c6fcac
 +                    <input class="mt-1 block w-full text-sm" type="file" accept=".lrc" @change="importLyrics" />
 +                </label>
 +                <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
-+                <template v-if="lyrics">
++                <template v-if="lyrics?.cues.length">
 +                    <div class="min-h-14 break-words">
 +                        <p class="font-semibold text-green-500">{{ activeLine || '♪' }}</p>
 +                        <p v-if="nextLine" class="text-sm text-muted-foreground">{{ nextLine }}</p>
@@ -69,6 +108,9 @@ index 0000000..3c6fcac
 +                        <Button size="sm" variant="outline" aria-label="Show lyrics half a second later" @click="lyrics.delayMs += 500">+0.5 s</Button>
 +                    </div>
 +                </template>
++                <p v-else-if="lyrics?.plainLyrics" class="max-h-52 overflow-auto whitespace-pre-wrap break-words text-sm">{{ lyrics.plainLyrics }}</p>
++                <p v-else class="text-sm text-muted-foreground" role="status">{{ lookupMessage }}</p>
++                <p v-if="automaticLyrics && !importedLyrics" class="text-xs text-muted-foreground">Lyrics provided by LRCLIB</p>
 +            </template>
 +        </div>
 +    </details>
@@ -78,7 +120,7 @@ index 0000000..3c6fcac
 +    import { computed, reactive, ref, watch } from 'vue';
 +    import { Button } from '@/components/ui/button';
 +    import { estimatePosition } from '../../shared/utils/uwxOsc';
-+    import { currentCueIndex, parseLrc } from '../../shared/utils/uwxLyrics';
++    import { currentCueIndex, lookupLyrics, parseLrc } from '../../shared/utils/uwxLyrics';
 +
 +    const props = defineProps({ media: { type: Object, default: null } });
 +    const open = ref(false);
@@ -90,11 +132,55 @@ index 0000000..3c6fcac
 +        if (!media?.title) return '';
 +        return JSON.stringify([media.source, media.artist, media.title, Math.round(media.durationSeconds || 0)]);
 +    });
-+    const lyrics = computed(() => lyricsByTrack.get(trackKey.value));
++
++    const lookupMessage = ref('');
++    const automaticResults = reactive(new Map());
++    const importedLyrics = computed(() => lyricsByTrack.get(trackKey.value));
++    const automaticLyrics = computed(() => automaticResults.get(trackKey.value));
++    const lyrics = computed(() => importedLyrics.value ?? automaticLyrics.value);
 +
 +    watch(trackKey, () => { error.value = ''; });
 +    watch(
-+        () => open.value && Boolean(lyrics.value) && props.media?.status === 'playing',
++        [open, trackKey, importedLyrics],
++        async ([isOpen, key, imported], _, onCleanup) => {
++            if (!isOpen || !key || imported) return;
++            lookupMessage.value = '';
++            const media = props.media;
++            if (!media.artist?.trim() || !Number.isFinite(media.durationSeconds) || media.durationSeconds < 1) {
++                lookupMessage.value = 'Automatic lookup needs the track artist and duration.';
++                return;
++            }
++
++            if (!automaticResults.has(key)) {
++                const controller = new AbortController();
++                const ready = new Promise((resolve) => {
++                    const delay = setTimeout(resolve, 300);
++                    onCleanup(() => {
++                        clearTimeout(delay);
++                        controller.abort();
++                        resolve();
++                    });
++                });
++                lookupMessage.value = 'Finding lyrics…';
++                try {
++                    await ready;
++                    if (controller.signal.aborted) return;
++                    const result = await lookupLyrics(media, controller.signal);
++                    if (controller.signal.aborted) return;
++                    if (automaticResults.size >= 40) automaticResults.delete(automaticResults.keys().next().value);
++                    automaticResults.set(key, result);
++                } catch {
++                    if (!controller.signal.aborted) lookupMessage.value = 'Lyrics lookup is unavailable. Reopen this panel to retry.';
++                    return;
++                }
++            }
++            lookupMessage.value = automaticResults.get(key)?.instrumental
++                ? 'Instrumental track.'
++                : 'No matching lyrics found.';
++        }
++    );
++    watch(
++        () => open.value && Boolean(lyrics.value?.cues.length) && props.media?.status === 'playing',
 +        (playing, _, onCleanup) => {
 +            now.value = Date.now();
 +            if (!playing) return;
