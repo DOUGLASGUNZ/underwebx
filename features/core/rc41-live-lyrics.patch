@@ -80,16 +80,76 @@ index 0000000..b832c59
 +    if (!cues.some((cue) => cue.text) && !plainLyrics) return null;
 +    return { cues: cues.some((cue) => cue.text) ? cues : [], plainLyrics, delayMs: 0 };
 +}
+diff --git a/src/stores/oscLab.js b/src/stores/oscLab.js
+index ca6cb89..af62c8b 100644
+--- a/src/stores/oscLab.js
++++ b/src/stores/oscLab.js
+@@ -59,6 +59,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
+     const now = ref(Date.now());
+ 
+     const media = ref(null);
++    const chatboxLyric = ref('');
+     const mediaState = ref('idle');
+     const weather = ref(null);
+     const weatherState = ref('');
+@@ -116,7 +117,9 @@ export const useOscLabStore = defineStore('OscLab', () => {
+ 
+     /** What VRChat would show right now (updates every second for the live preview). */
+     const preview = computed(() => {
+-        const lines = renderModuleLines(settings, liveData.value, now.value);
++        const lines = chatboxLyric.value
++            ? [{ key: 'lyrics', text: chatboxLyric.value }]
++            : renderModuleLines(settings, liveData.value, now.value);
+         const fitted = fitChatbox(lines);
+         return {
+             ...fitted,
+@@ -196,7 +199,9 @@ export const useOscLabStore = defineStore('OscLab', () => {
+         sendsLastMinute.value = sendTimes.length;
+         if (settings.modules.status.enabled) rotateStatusIfDue();
+         const text = settings.enabled ? preview.value.text : '';
+-        const key = settings.enabled ? meaningfulKey(settings, liveData.value) : '';
++        const key = settings.enabled
++            ? (chatboxLyric.value ? `lyrics:${text}` : meaningfulKey(settings, liveData.value))
++            : '';
+         const decision = scheduler.decide({
+             now: now.value,
+             text,
+@@ -464,6 +469,10 @@ export const useOscLabStore = defineStore('OscLab', () => {
+         await transmit('', 'hidden');
+     }
+ 
++    function setChatboxLyric(line) {
++        chatboxLyric.value = line.replace(/\s+/g, ' ').trim();
++    }
++
+     function setEventStatus(text) {
+         eventStatus.value = String(text || '').trim().slice(0, 140);
+     }
+@@ -558,6 +567,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
+         currentStatus,
+         eventStatus,
+         setEventStatus,
++        setChatboxLyric,
+         eventVideo,
+         setEventVideo,
+         heartRate,
 diff --git a/src/views/UnderWeb/UwxLiveLyrics.vue b/src/views/UnderWeb/UwxLiveLyrics.vue
 new file mode 100644
-index 0000000..fe55078
+index 0000000..f27a1a0
 --- /dev/null
 +++ b/src/views/UnderWeb/UwxLiveLyrics.vue
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,158 @@
 +<template>
 +    <details class="rounded-md border p-3" @toggle="open = $event.target.open">
 +        <summary class="cursor-pointer text-sm font-semibold">Live Lyrics</summary>
 +        <div v-if="open" class="mt-3 space-y-2">
++            <label class="flex items-center gap-2 text-sm">
++                <input v-model="sendToChatbox" type="checkbox" />
++                Show synced lyrics in VRChat chatbox
++            </label>
++            <p v-if="sendToChatbox && !osc.settings.enabled" class="text-sm text-muted-foreground">
++                Arm OSC Lab to send lyrics.
++            </p>
 +            <p v-if="!trackKey" class="text-sm text-muted-foreground">Play a song to load its lyrics.</p>
 +            <template v-else>
 +                <label class="block text-sm">
@@ -117,12 +177,15 @@ index 0000000..fe55078
 +</template>
 +
 +<script setup>
-+    import { computed, reactive, ref, watch } from 'vue';
++    import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 +    import { Button } from '@/components/ui/button';
++    import { useOscLabStore } from '../../stores';
 +    import { estimatePosition } from '../../shared/utils/uwxOsc';
 +    import { currentCueIndex, lookupLyrics, parseLrc } from '../../shared/utils/uwxLyrics';
 +
 +    const props = defineProps({ media: { type: Object, default: null } });
++    const osc = useOscLabStore();
++    const sendToChatbox = ref(false);
 +    const open = ref(false);
 +    const now = ref(Date.now());
 +    const error = ref('');
@@ -197,6 +260,12 @@ index 0000000..fe55078
 +    });
 +    const activeLine = computed(() => lyrics.value?.cues[activeIndex.value]?.text);
 +    const nextLine = computed(() => lyrics.value?.cues[activeIndex.value + 1]?.text);
++
++    watch(
++        () => sendToChatbox.value && open.value && props.media?.status === 'playing' ? activeLine.value : '',
++        (line) => osc.setChatboxLyric(line || '')
++    );
++    onBeforeUnmount(() => osc.setChatboxLyric(''));
 +
 +    let importSequence = 0;
 +    async function importLyrics(event) {
