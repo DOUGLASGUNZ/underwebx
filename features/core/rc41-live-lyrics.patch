@@ -80,8 +80,57 @@ index 0000000..b832c59
 +    if (!cues.some((cue) => cue.text) && !plainLyrics) return null;
 +    return { cues: cues.some((cue) => cue.text) ? cues : [], plainLyrics, delayMs: 0 };
 +}
+diff --git a/src/shared/utils/uwxOsc.js b/src/shared/utils/uwxOsc.js
+index f1bd3ef..5cf0cae 100644
+--- a/src/shared/utils/uwxOsc.js
++++ b/src/shared/utils/uwxOsc.js
+@@ -388,7 +388,7 @@ export function renderModuleLines(settings, data, now = Date.now()) {
+  * Fit lines into VRChat's chatbox (144 characters, 9 lines). Drops the lowest
+  * priority module (last in order) first, and only truncates if one line alone is too long.
+  */
+-export function fitChatbox(lines) {
++export function fitChatbox(lines, lyric = '') {
+     let kept = lines.slice(0, CHATBOX_MAX_LINES);
+     const tooLong = () => charCount(kept.map((l) => l.text).join('\n')) > CHATBOX_MAX_CHARS;
+     const isFrame = (l) => l.key === 'frame-header' || l.key === 'frame-footer';
+@@ -403,7 +403,22 @@ export function fitChatbox(lines) {
+     if (tooLong()) kept = kept.filter((l) => !isFrame(l));
+     let text = kept.map((l) => l.text).join('\n');
+     if (charCount(text) > CHATBOX_MAX_CHARS) text = Array.from(text).slice(0, CHATBOX_MAX_CHARS - 1).join('') + '…';
+-    return { text, keys: kept.map((l) => l.key), dropped: lines.length - kept.length };
++    const keys = kept.map((line) => line.key);
++    const dropped = lines.length - kept.length;
++    const available = CHATBOX_MAX_CHARS - charCount(text) - (text ? 1 : 0);
++    if (lyric && available > 0 && keys.length < CHATBOX_MAX_LINES) {
++        const characters = Array.from(lyric);
++        const fittedLyric = characters.length > available
++            ? characters.slice(0, available - 1).join('') + '…'
++            : lyric;
++        const footer = keys.indexOf('frame-footer');
++        const index = footer < 0 ? keys.length : footer;
++        const textLines = text ? text.split('\n') : [];
++        textLines.splice(index, 0, fittedLyric);
++        keys.splice(index, 0, 'lyrics');
++        text = textLines.join('\n');
++    }
++    return { text, keys, dropped };
+ }
+ 
+ /**
+@@ -414,9 +429,8 @@ export function fitChatbox(lines) {
+ export function meaningfulKey(settings, data) {
+     const frozen = data.media ? { ...data.media, positionSeconds: 0, sampledAt: 0 } : data.media;
+     const video = data.video ? { ...data.video, startedAt: 0 } : data.video;
+-    return renderModuleLines(settings, { ...data, media: frozen, video }, 0)
+-        .map((l) => l.text)
+-        .join('\n');
++    const lines = renderModuleLines(settings, { ...data, media: frozen, video }, 0);
++    return fitChatbox(lines, data.chatboxLyric).text;
+ }
+ 
+ /**
 diff --git a/src/stores/oscLab.js b/src/stores/oscLab.js
-index ca6cb89..af62c8b 100644
+index ca6cb89..4d52e6f 100644
 --- a/src/stores/oscLab.js
 +++ b/src/stores/oscLab.js
 @@ -59,6 +59,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
@@ -92,29 +141,24 @@ index ca6cb89..af62c8b 100644
      const mediaState = ref('idle');
      const weather = ref(null);
      const weatherState = ref('');
-@@ -116,7 +117,9 @@ export const useOscLabStore = defineStore('OscLab', () => {
+@@ -105,6 +106,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
  
+     const liveData = computed(() => ({
+         media: settings.modules.music.enabled ? media.value : null,
++        chatboxLyric: chatboxLyric.value,
+         video: settings.modules.video.enabled || eventVideo.value ? nowShowing.value : null,
+         pinnedVideo: eventVideo.value,
+         weather: settings.modules.weather.enabled ? weather.value : null,
+@@ -117,7 +119,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
      /** What VRChat would show right now (updates every second for the live preview). */
      const preview = computed(() => {
--        const lines = renderModuleLines(settings, liveData.value, now.value);
-+        const lines = chatboxLyric.value
-+            ? [{ key: 'lyrics', text: chatboxLyric.value }]
-+            : renderModuleLines(settings, liveData.value, now.value);
-         const fitted = fitChatbox(lines);
+         const lines = renderModuleLines(settings, liveData.value, now.value);
+-        const fitted = fitChatbox(lines);
++        const fitted = fitChatbox(lines, liveData.value.chatboxLyric);
          return {
              ...fitted,
-@@ -196,7 +199,9 @@ export const useOscLabStore = defineStore('OscLab', () => {
-         sendsLastMinute.value = sendTimes.length;
-         if (settings.modules.status.enabled) rotateStatusIfDue();
-         const text = settings.enabled ? preview.value.text : '';
--        const key = settings.enabled ? meaningfulKey(settings, liveData.value) : '';
-+        const key = settings.enabled
-+            ? (chatboxLyric.value ? `lyrics:${text}` : meaningfulKey(settings, liveData.value))
-+            : '';
-         const decision = scheduler.decide({
-             now: now.value,
-             text,
-@@ -464,6 +469,10 @@ export const useOscLabStore = defineStore('OscLab', () => {
+             chars: Array.from(fitted.text).length,
+@@ -464,6 +466,10 @@ export const useOscLabStore = defineStore('OscLab', () => {
          await transmit('', 'hidden');
      }
  
@@ -125,7 +169,7 @@ index ca6cb89..af62c8b 100644
      function setEventStatus(text) {
          eventStatus.value = String(text || '').trim().slice(0, 140);
      }
-@@ -558,6 +567,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
+@@ -558,6 +564,7 @@ export const useOscLabStore = defineStore('OscLab', () => {
          currentStatus,
          eventStatus,
          setEventStatus,
@@ -135,7 +179,7 @@ index ca6cb89..af62c8b 100644
          heartRate,
 diff --git a/src/views/UnderWeb/UwxLiveLyrics.vue b/src/views/UnderWeb/UwxLiveLyrics.vue
 new file mode 100644
-index 0000000..f27a1a0
+index 0000000..647442d
 --- /dev/null
 +++ b/src/views/UnderWeb/UwxLiveLyrics.vue
 @@ -0,0 +1,158 @@
@@ -145,7 +189,7 @@ index 0000000..f27a1a0
 +        <div v-if="open" class="mt-3 space-y-2">
 +            <label class="flex items-center gap-2 text-sm">
 +                <input v-model="sendToChatbox" type="checkbox" />
-+                Show synced lyrics in VRChat chatbox
++                Add synced lyrics to OSC status
 +            </label>
 +            <p v-if="sendToChatbox && !osc.settings.enabled" class="text-sm text-muted-foreground">
 +                Arm OSC Lab to send lyrics.
