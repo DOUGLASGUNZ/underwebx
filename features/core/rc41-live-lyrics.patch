@@ -1,6 +1,6 @@
 diff --git a/src/shared/utils/uwxLyrics.js b/src/shared/utils/uwxLyrics.js
 new file mode 100644
-index 0000000..b832c59
+index 0000000..720e8dc
 --- /dev/null
 +++ b/src/shared/utils/uwxLyrics.js
 @@ -0,0 +1,76 @@
@@ -74,11 +74,11 @@ index 0000000..b832c59
 +    const match = candidates[0];
 +    if (!match) return null;
 +
-+    if (match.instrumental) return { instrumental: true, cues: [], plainLyrics: '', delayMs: 0 };
++    if (match.instrumental) return { instrumental: true, cues: [], plainLyrics: '' };
 +    const cues = parseLrc(typeof match.syncedLyrics === 'string' ? match.syncedLyrics : '');
 +    const plainLyrics = typeof match.plainLyrics === 'string' ? match.plainLyrics.trim() : '';
 +    if (!cues.some((cue) => cue.text) && !plainLyrics) return null;
-+    return { cues: cues.some((cue) => cue.text) ? cues : [], plainLyrics, delayMs: 0 };
++    return { cues: cues.some((cue) => cue.text) ? cues : [], plainLyrics };
 +}
 diff --git a/src/shared/utils/uwxOsc.js b/src/shared/utils/uwxOsc.js
 index f1bd3ef..5cf0cae 100644
@@ -179,10 +179,10 @@ index ca6cb89..4d52e6f 100644
          heartRate,
 diff --git a/src/views/UnderWeb/UwxLiveLyrics.vue b/src/views/UnderWeb/UwxLiveLyrics.vue
 new file mode 100644
-index 0000000..647442d
+index 0000000..b9f2fa3
 --- /dev/null
 +++ b/src/views/UnderWeb/UwxLiveLyrics.vue
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,176 @@
 +<template>
 +    <details class="rounded-md border p-3" @toggle="open = $event.target.open">
 +        <summary class="cursor-pointer text-sm font-semibold">Live Lyrics</summary>
@@ -207,9 +207,9 @@ index 0000000..647442d
 +                        <p v-if="nextLine" class="text-sm text-muted-foreground">{{ nextLine }}</p>
 +                    </div>
 +                    <div class="flex flex-wrap items-center gap-2">
-+                        <Button size="sm" variant="outline" aria-label="Show lyrics half a second earlier" @click="lyrics.delayMs -= 500">−0.5 s</Button>
-+                        <span class="text-sm">Lyrics delay {{ (lyrics.delayMs / 1000).toFixed(1) }} s</span>
-+                        <Button size="sm" variant="outline" aria-label="Show lyrics half a second later" @click="lyrics.delayMs += 500">+0.5 s</Button>
++                        <Button size="sm" variant="outline" aria-label="Show lyrics half a second earlier" @click="adjustDelay(-500)">−0.5 s</Button>
++                        <span class="text-sm">Lyrics delay {{ (delayMs / 1000).toFixed(1) }} s</span>
++                        <Button size="sm" variant="outline" aria-label="Show lyrics half a second later" @click="adjustDelay(500)">+0.5 s</Button>
 +                    </div>
 +                </template>
 +                <p v-else-if="lyrics?.plainLyrics" class="max-h-52 overflow-auto whitespace-pre-wrap break-words text-sm">{{ lyrics.plainLyrics }}</p>
@@ -231,6 +231,24 @@ index 0000000..647442d
 +    const osc = useOscLabStore();
 +    const sendToChatbox = ref(false);
 +    const open = ref(false);
++    const delayKey = 'UWX_lyricsDelayMs';
++    const delayMs = ref(0);
++    try {
++        const savedDelay = Number(localStorage.getItem(delayKey));
++        if (Number.isSafeInteger(savedDelay)) delayMs.value = savedDelay;
++    } catch {
++        // Lyrics still work when browser storage is unavailable.
++    }
++
++    function adjustDelay(deltaMs) {
++        delayMs.value += deltaMs;
++        try {
++            localStorage.setItem(delayKey, String(delayMs.value));
++        } catch {
++            // Keep the adjustment for the current panel when storage is unavailable.
++        }
++    }
++
 +    const now = ref(Date.now());
 +    const error = ref('');
 +    const lyricsByTrack = reactive(new Map());
@@ -300,7 +318,7 @@ index 0000000..647442d
 +    const activeIndex = computed(() => {
 +        if (!lyrics.value) return -1;
 +        const positionMs = estimatePosition(props.media, now.value) * 1000;
-+        return currentCueIndex(lyrics.value.cues, positionMs - lyrics.value.delayMs);
++        return currentCueIndex(lyrics.value.cues, positionMs - delayMs.value);
 +    });
 +    const activeLine = computed(() => lyrics.value?.cues[activeIndex.value]?.text);
 +    const nextLine = computed(() => lyrics.value?.cues[activeIndex.value + 1]?.text);
@@ -333,7 +351,7 @@ index 0000000..647442d
 +                error.value = 'This file has no timed lyric lines.';
 +                return;
 +            }
-+            lyricsByTrack.set(key, { cues, delayMs: 0 });
++            lyricsByTrack.set(key, { cues });
 +        } catch {
 +            if (sequence === importSequence && key === trackKey.value) {
 +                error.value = 'Could not read the lyrics file.';
