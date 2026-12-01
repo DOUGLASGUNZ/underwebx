@@ -92,10 +92,10 @@ index 6b5629d..2f78537 100644
  
 diff --git a/src/shared/utils/__tests__/uwxJournal.test.js b/src/shared/utils/__tests__/uwxJournal.test.js
 new file mode 100644
-index 0000000..50d8339
+index 0000000..787b302
 --- /dev/null
 +++ b/src/shared/utils/__tests__/uwxJournal.test.js
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +import { describe, expect, test } from 'vitest';
 +import { journalWorld, reconcileMedalClips } from '../uwxJournal';
 +
@@ -115,17 +115,18 @@ index 0000000..50d8339
 +        const changed = { ...file, size: 25, modifiedAt: 220 };
 +        const second = reconcileMedalClips([changed], first.next, new Set(), [visit]);
 +        expect(second.clips).toEqual([]);
-+        const third = reconcileMedalClips([changed], second.next, new Set(), [visit]);
-+        expect(third.clips).toEqual([{ ...changed, worldId: 'world-a', worldName: 'SIGNAL' }]);
++        const event = { name: 'SIGNAL After Hours', startedAt: 120, endedAt: 190 };
++        const third = reconcileMedalClips([changed], second.next, new Set(), [visit], [event]);
++        expect(third.clips).toEqual([{ ...changed, worldId: 'world-a', worldName: 'SIGNAL', eventName: event.name }]);
 +        expect(reconcileMedalClips([changed], third.next, new Set([file.path]), [visit]).clips).toEqual([]);
 +    });
 +});
 diff --git a/src/shared/utils/uwxJournal.js b/src/shared/utils/uwxJournal.js
 new file mode 100644
-index 0000000..2de33d2
+index 0000000..1254d2f
 --- /dev/null
 +++ b/src/shared/utils/uwxJournal.js
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +/** Keep the public world ID and leave the instance suffix out of journal storage. */
 +export function journalWorld(location) {
 +    const id = String(location?.location || '').split(':')[0];
@@ -134,7 +135,7 @@ index 0000000..2de33d2
 +}
 +
 +/** A completed capture needs two matching observations. Tag by capture timestamp, not polling time. */
-+export function reconcileMedalClips(files, previous, known, visits) {
++export function reconcileMedalClips(files, previous, known, visits, events = []) {
 +    const next = new Map();
 +    const clips = [];
 +    for (const file of files) {
@@ -143,16 +144,17 @@ index 0000000..2de33d2
 +        next.set(file.path, signature);
 +        if (previous.get(file.path) !== signature) continue;
 +        const visit = visits.find((world) => file.createdAt >= world.joinedAt && file.createdAt < world.leftAt);
-+        clips.push({ ...file, worldId: visit?.id || '', worldName: visit?.name || '' });
++        const event = events.find((run) => file.createdAt >= run.startedAt && file.createdAt < (run.endedAt ?? Infinity));
++        clips.push({ ...file, worldId: visit?.id || '', worldName: visit?.name || '', eventName: event?.name || '' });
 +    }
 +    return { next, clips };
 +}
 diff --git a/src/stores/uwxJournal.js b/src/stores/uwxJournal.js
 new file mode 100644
-index 0000000..8b33a5f
+index 0000000..5513a5a
 --- /dev/null
 +++ b/src/stores/uwxJournal.js
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,144 @@
 +import { computed, ref, watch } from 'vue';
 +import { defineStore } from 'pinia';
 +import { toast } from 'vue-sonner';
@@ -161,6 +163,7 @@ index 0000000..8b33a5f
 +import { journalWorld, reconcileMedalClips } from '../shared/utils/uwxJournal';
 +import { useGameStore } from './game';
 +import { useLocationStore } from './location';
++import { useUwxEventModeStore } from './uwxEventMode';
 +
 +const KEY = 'UWX_worldJournal';
 +const POLL_MS = 5000;
@@ -169,6 +172,7 @@ index 0000000..8b33a5f
 +export const useUwxJournalStore = defineStore('UwxJournal', () => {
 +    const game = useGameStore();
 +    const location = useLocationStore();
++    const eventMode = useUwxEventModeStore();
 +    const currentWorld = computed(() => game.isGameRunning ? journalWorld(location.lastLocation) : null);
 +    const journal = ref({});
 +    const clips = ref([]);
@@ -225,7 +229,9 @@ index 0000000..8b33a5f
 +        try {
 +            const files = JSON.parse(await AppApi.GetUwxMedalClips(directory, scanSince));
 +            if (revision !== folderRevision) return;
-+            const result = reconcileMedalClips(files, observed, knownPaths, [activeVisit, ...recentVisits].filter(Boolean));
++            const worlds = [activeVisit, ...recentVisits].filter(Boolean);
++            const events = [...eventMode.history, eventMode.active].filter(Boolean);
++            const result = reconcileMedalClips(files, observed, knownPaths, worlds, events);
 +            observed = result.next;
 +            scanError.value = '';
 +            if (!result.clips.length) return;
@@ -343,7 +349,7 @@ index eb48a76..24e27a7 100644
      const activePanelMeta = computed(() => {
 diff --git a/src/views/UnderWeb/UwxWorldJournal.vue b/src/views/UnderWeb/UwxWorldJournal.vue
 new file mode 100644
-index 0000000..4b270a3
+index 0000000..8ee1271
 --- /dev/null
 +++ b/src/views/UnderWeb/UwxWorldJournal.vue
 @@ -0,0 +1,124 @@
@@ -367,12 +373,12 @@ index 0000000..4b270a3
 +                    <li v-for="clip in visibleClips" :key="clip.path" class="flex items-center justify-between gap-3 py-2">
 +                        <div class="min-w-0">
 +                            <p class="break-words font-medium">{{ clip.name }}</p>
-+                            <p class="text-xs text-muted-foreground">{{ clip.worldName || 'World unavailable' }} · {{ formatDate(clip.createdAt) }}</p>
++                            <p class="text-xs text-muted-foreground">{{ clip.worldName || 'World unavailable' }}<template v-if="clip.eventName"> · {{ clip.eventName }}</template> · {{ formatDate(clip.createdAt) }}</p>
 +                        </div>
 +                        <Button size="sm" variant="outline" @click="revealClip(clip.path)">Show file</Button>
 +                    </li>
 +                </ul>
-+                <p v-else class="text-sm text-muted-foreground">No clips recorded here yet.</p>
++                <p v-else class="text-sm text-muted-foreground">No clips in your journal yet.</p>
 +            </CardContent>
 +        </Card>
 +
