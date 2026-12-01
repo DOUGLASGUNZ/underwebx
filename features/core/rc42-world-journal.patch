@@ -1,0 +1,479 @@
+diff --git a/Dotnet/AppApi/Common/UwxMedal.cs b/Dotnet/AppApi/Common/UwxMedal.cs
+new file mode 100644
+index 0000000..ef417ee
+--- /dev/null
++++ b/Dotnet/AppApi/Common/UwxMedal.cs
+@@ -0,0 +1,42 @@
++using System;
++using System.IO;
++using System.Linq;
++using System.Threading.Tasks;
++using Newtonsoft.Json;
++
++namespace VRCX;
++
++public partial class AppApi
++{
++    public Task<string> GetUwxMedalClips(string folder, double sinceMs)
++    {
++        return Task.Run(() =>
++        {
++            if (!Path.IsPathFullyQualified(folder) || !Directory.Exists(folder))
++                throw new DirectoryNotFoundException("The Medal capture folder is unavailable.");
++
++            var since = DateTimeOffset.FromUnixTimeMilliseconds((long)sinceMs);
++            var options = new EnumerationOptions
++            {
++                RecurseSubdirectories = true,
++                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System,
++                MaxRecursionDepth = 8,
++                IgnoreInaccessible = false,
++                MatchCasing = MatchCasing.CaseInsensitive
++            };
++            var clips = new DirectoryInfo(folder).EnumerateFiles("*.mp4", options)
++                .Where(file => file.CreationTimeUtc >= since.UtcDateTime && file.Length > 0)
++                .OrderByDescending(file => file.CreationTimeUtc)
++                .Take(100)
++                .Select(file => new
++                {
++                    path = file.FullName,
++                    name = Path.GetFileNameWithoutExtension(file.Name),
++                    createdAt = new DateTimeOffset(file.CreationTimeUtc).ToUnixTimeMilliseconds(),
++                    modifiedAt = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
++                    size = file.Length
++                });
++            return JsonConvert.SerializeObject(clips);
++        });
++    }
++}
+diff --git a/src/App.vue b/src/App.vue
+index 7942f49..d341d4f 100644
+--- a/src/App.vue
++++ b/src/App.vue
+@@ -37,6 +37,7 @@
+     import { useUwxThemeStore } from './stores/uwxTheme';
+     import { useUwxCrewStore } from './stores/uwxCrew';
+     import { useUwxShareStore } from './stores/uwxShare';
++    import { useUwxJournalStore } from './stores/uwxJournal';
+     import { useUwxLobbyGuardStore } from './stores/uwxLobbyGuard';
+     import { useUwxAccountStore } from './stores/uwxAccount';
+     import { useUwxDiscordAlertsStore } from './stores/uwxDiscordAlerts';
+@@ -104,6 +105,7 @@
+             void useUwxCrewStore().init();
+             // Offer to post new VRChat photos to the UnderWeb showcase (only if switched on).
+             void useUwxShareStore().init();
++            void useUwxJournalStore().init();
+         }
+ 
+         runCheckVRChatDebugLoggingFlow();
+diff --git a/src/components/nav-menu/navLayoutDefaults.js b/src/components/nav-menu/navLayoutDefaults.js
+index 85f8127..40bee7a 100644
+--- a/src/components/nav-menu/navLayoutDefaults.js
++++ b/src/components/nav-menu/navLayoutDefaults.js
+@@ -28,6 +28,7 @@ export function createBaseDefaultNavLayout(t) {
+         { type: 'item', key: 'uwx-approvals' },
+         { type: 'item', key: 'uwx-safety' },
+         { type: 'item', key: 'uwx-osc' },
++        { type: 'item', key: 'uwx-journal' },
+         {
+             type: 'folder',
+             id: 'default-folder-favorites',
+diff --git a/src/shared/constants/uwxNav.js b/src/shared/constants/uwxNav.js
+index 6b5629d..2f78537 100644
+--- a/src/shared/constants/uwxNav.js
++++ b/src/shared/constants/uwxNav.js
+@@ -11,6 +11,7 @@ export const UWX_PANELS = Object.freeze([
+     { id: 'approvals', key: 'uwx-approvals', route: 'uwx-approvals', path: 'uwx/approvals', label: 'Approvals', icon: 'ri-checkbox-multiple-line', access: 'underwebStaff' },
+     { id: 'safety', key: 'uwx-safety', route: 'uwx-safety', path: 'uwx/safety', label: 'Safety Intel', icon: 'ri-shield-check-line', access: 'all' },
+     { id: 'osc', key: 'uwx-osc', route: 'uwx-osc', path: 'uwx/osc', label: 'Chatbox (OSC)', icon: 'ri-chat-3-line', access: 'all' },
++    { id: 'journal', key: 'uwx-journal', route: 'uwx-journal', path: 'uwx/journal', label: 'World Journal', icon: 'ri-book-open-line', access: 'all' },
+     { id: 'system', key: 'uwx-system', route: 'uwx-system', path: 'uwx/system', label: 'UWX Settings', icon: 'ri-settings-3-line', access: 'all' }
+ ]);
+ 
+diff --git a/src/shared/utils/__tests__/uwxJournal.test.js b/src/shared/utils/__tests__/uwxJournal.test.js
+new file mode 100644
+index 0000000..787b302
+--- /dev/null
++++ b/src/shared/utils/__tests__/uwxJournal.test.js
+@@ -0,0 +1,25 @@
++import { describe, expect, test } from 'vitest';
++import { journalWorld, reconcileMedalClips } from '../uwxJournal';
++
++describe('World Journal', () => {
++    test('keeps the world identity without private instance information', () => {
++        const id = 'wrld_00000000-0000-0000-0000-000000000001';
++        expect(journalWorld({ location: `${id}:123~private(info)`, date: 42, name: 'SIGNAL' }))
++            .toEqual({ id, name: 'SIGNAL', joinedAt: 42 });
++        expect(journalWorld({ location: 'traveling' })).toBeNull();
++    });
++
++    test('waits while a clip is changing and attributes it to the world at capture time', () => {
++        const visit = { id: 'world-a', name: 'SIGNAL', joinedAt: 100, leftAt: 200 };
++        const file = { path: 'clip.mp4', createdAt: 150, modifiedAt: 180, size: 12 };
++        const first = reconcileMedalClips([file], new Map(), new Set(), [visit]);
++        expect(first.clips).toEqual([]);
++        const changed = { ...file, size: 25, modifiedAt: 220 };
++        const second = reconcileMedalClips([changed], first.next, new Set(), [visit]);
++        expect(second.clips).toEqual([]);
++        const event = { name: 'SIGNAL After Hours', startedAt: 120, endedAt: 190 };
++        const third = reconcileMedalClips([changed], second.next, new Set(), [visit], [event]);
++        expect(third.clips).toEqual([{ ...changed, worldId: 'world-a', worldName: 'SIGNAL', eventName: event.name }]);
++        expect(reconcileMedalClips([changed], third.next, new Set([file.path]), [visit]).clips).toEqual([]);
++    });
++});
+diff --git a/src/shared/utils/uwxJournal.js b/src/shared/utils/uwxJournal.js
+new file mode 100644
+index 0000000..1254d2f
+--- /dev/null
++++ b/src/shared/utils/uwxJournal.js
+@@ -0,0 +1,22 @@
++/** Keep the public world ID and leave the instance suffix out of journal storage. */
++export function journalWorld(location) {
++    const id = String(location?.location || '').split(':')[0];
++    if (!/^wrld_[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return null;
++    return { id, name: location.name || id, joinedAt: Number(location.date) || Date.now() };
++}
++
++/** A completed capture needs two matching observations. Tag by capture timestamp, not polling time. */
++export function reconcileMedalClips(files, previous, known, visits, events = []) {
++    const next = new Map();
++    const clips = [];
++    for (const file of files) {
++        if (known.has(file.path)) continue;
++        const signature = `${file.size}:${file.modifiedAt}`;
++        next.set(file.path, signature);
++        if (previous.get(file.path) !== signature) continue;
++        const visit = visits.find((world) => file.createdAt >= world.joinedAt && file.createdAt < world.leftAt);
++        const event = events.find((run) => file.createdAt >= run.startedAt && file.createdAt < (run.endedAt ?? Infinity));
++        clips.push({ ...file, worldId: visit?.id || '', worldName: visit?.name || '', eventName: event?.name || '' });
++    }
++    return { next, clips };
++}
+diff --git a/src/stores/uwxJournal.js b/src/stores/uwxJournal.js
+new file mode 100644
+index 0000000..5513a5a
+--- /dev/null
++++ b/src/stores/uwxJournal.js
+@@ -0,0 +1,144 @@
++import { computed, ref, watch } from 'vue';
++import { defineStore } from 'pinia';
++import { toast } from 'vue-sonner';
++
++import configRepository from '../services/config';
++import { journalWorld, reconcileMedalClips } from '../shared/utils/uwxJournal';
++import { useGameStore } from './game';
++import { useLocationStore } from './location';
++import { useUwxEventModeStore } from './uwxEventMode';
++
++const KEY = 'UWX_worldJournal';
++const POLL_MS = 5000;
++const HISTORY_LIMIT = 300;
++
++export const useUwxJournalStore = defineStore('UwxJournal', () => {
++    const game = useGameStore();
++    const location = useLocationStore();
++    const eventMode = useUwxEventModeStore();
++    const currentWorld = computed(() => game.isGameRunning ? journalWorld(location.lastLocation) : null);
++    const journal = ref({});
++    const clips = ref([]);
++    const visits = ref([]);
++    const folder = ref('');
++    const scanError = ref('');
++    const settingsError = ref('');
++    const ready = ref(false);
++    let initialized = false;
++    let saveQueue = Promise.resolve();
++    let activeVisit = null;
++    let recentVisits = [];
++    let observed = new Map();
++    let knownPaths = new Set();
++    let scanning = false;
++    let scanSince = Date.now();
++    let folderRevision = 0;
++
++    function save() {
++        const snapshot = JSON.stringify({ journal: journal.value, visits: visits.value, clips: clips.value, folder: folder.value });
++        saveQueue = saveQueue.then(async () => {
++            try {
++                await configRepository.setString(KEY, snapshot);
++                settingsError.value = '';
++            } catch {
++                settingsError.value = 'Could not save the World Journal locally.';
++            }
++        });
++    }
++
++    function trackVisit(world) {
++        const now = Date.now();
++        if (activeVisit) {
++            activeVisit.leftAt = world?.joinedAt || now;
++            recentVisits = [activeVisit, ...recentVisits.filter((visit) => visit.leftAt > now - 120000)];
++            activeVisit = null;
++        }
++        if (!world) return;
++
++        const { id, name, joinedAt } = world;
++        activeVisit = { id, name, joinedAt, leftAt: Infinity };
++        const previous = visits.value[0];
++        if (previous?.worldId === id && previous.joinedAt === joinedAt) return;
++        visits.value = [{ worldId: id, name, joinedAt }, ...visits.value].slice(0, HISTORY_LIMIT);
++        save();
++    }
++
++    async function scan() {
++        const directory = folder.value;
++        if (!directory || scanning) return;
++
++        scanning = true;
++        const revision = folderRevision;
++        try {
++            const files = JSON.parse(await AppApi.GetUwxMedalClips(directory, scanSince));
++            if (revision !== folderRevision) return;
++            const worlds = [activeVisit, ...recentVisits].filter(Boolean);
++            const events = [...eventMode.history, eventMode.active].filter(Boolean);
++            const result = reconcileMedalClips(files, observed, knownPaths, worlds, events);
++            observed = result.next;
++            scanError.value = '';
++            if (!result.clips.length) return;
++
++            for (const clip of result.clips) knownPaths.add(clip.path);
++            clips.value = [...result.clips, ...clips.value]
++                .sort((a, b) => b.createdAt - a.createdAt)
++                .slice(0, HISTORY_LIMIT);
++            save();
++            const latest = result.clips[0];
++            toast.success(latest.worldName ? `Medal clip saved · ${latest.worldName}` : 'Medal clip added to World Journal');
++        } catch {
++            if (revision === folderRevision) scanError.value = 'Could not read the Medal capture folder. Check the folder or choose it again.';
++        } finally {
++            scanning = false;
++        }
++    }
++
++    async function init() {
++        if (initialized) return;
++        initialized = true;
++        try {
++            const saved = await configRepository.getObject(KEY, {});
++            journal.value = saved?.journal || {};
++            visits.value = Array.isArray(saved?.visits) ? saved.visits.slice(0, HISTORY_LIMIT) : [];
++            clips.value = Array.isArray(saved?.clips) ? saved.clips.slice(0, HISTORY_LIMIT) : [];
++            knownPaths = new Set(clips.value.map((clip) => clip.path));
++            folder.value = typeof saved?.folder === 'string' ? saved.folder : '';
++        } catch {
++            settingsError.value = 'Could not read the saved World Journal.';
++        }
++        ready.value = true;
++        watch(
++            () => currentWorld.value && `${currentWorld.value.id}:${currentWorld.value.joinedAt}`,
++            () => trackVisit(currentWorld.value),
++            { immediate: true }
++        );
++        setInterval(() => void scan(), POLL_MS);
++    }
++
++    function setFolder(path) {
++        folderRevision++;
++        folder.value = path;
++        scanSince = Date.now();
++        observed = new Map();
++        scanError.value = '';
++        save();
++        void scan();
++    }
++
++    async function chooseFolder() {
++        try {
++            const selected = await AppApi.OpenFolderSelectorDialog(folder.value);
++            if (selected) setFolder(selected);
++        } catch {
++            scanError.value = 'Could not open the folder picker.';
++        }
++    }
++
++    function updateWorld(world, changes) {
++        const current = journal.value[world.id];
++        journal.value[world.id] = { note: '', bookmarked: false, ...current, name: world.name, ...changes };
++        save();
++    }
++
++    return { currentWorld, journal, clips, visits, folder, ready, scanError, settingsError, init, chooseFolder, setFolder, updateWorld };
++});
+diff --git a/src/types/globals.d.ts b/src/types/globals.d.ts
+index 925c0db..edf22ea 100644
+--- a/src/types/globals.d.ts
++++ b/src/types/globals.d.ts
+@@ -209,6 +209,7 @@ declare global {
+         OpenVrcScreenshotsFolder(): Promise<boolean>;
+         OpenCrashVrcCrashDumps(): Promise<boolean>;
+         OpenShortcutFolder(): Promise<void>;
++        GetUwxMedalClips(folder: string, sinceMs: number): Promise<string>;
+         OpenFolderAndSelectItem(path: string, isFolder?: boolean): Promise<void>;
+         OpenFolderSelectorDialog(defaultPath?: string): Promise<string>;
+         OpenFileSelectorDialog(defaultPath?: string, defaultExt?: string, defaultFilter?: string): Promise<string>;
+diff --git a/src/views/UnderWeb/UnderWeb.vue b/src/views/UnderWeb/UnderWeb.vue
+index eb48a76..24e27a7 100644
+--- a/src/views/UnderWeb/UnderWeb.vue
++++ b/src/views/UnderWeb/UnderWeb.vue
+@@ -94,6 +94,7 @@
+         <UwxGroupIntel v-if="activePanel === 'intel'" />
+         <UwxModerationCenter v-if="activePanel === 'moderation'" />
+         <UwxStaffDashboard v-if="activePanel === 'staff'" @goto="activePanel = $event" />
++        <UwxWorldJournal v-if="activePanel === 'journal'" />
+         <UwxOscLab v-if="activePanel === 'osc'" />
+ 
+         <div class="uwx-grid">
+@@ -1101,6 +1102,7 @@
+     import { useUwxSilkStore } from '../../stores/uwxSilk';
+     import { useUwxStaffOpsStore } from '../../stores/uwxStaffOps';
+     import { useUwxModerationStore } from '../../stores/uwxModeration';
++    import UwxWorldJournal from './UwxWorldJournal.vue';
+     import UwxOscLab from './UwxOscLab.vue';
+     import UwxEventMode from './UwxEventMode.vue';
+     import UwxLobbyBoard from './UwxLobbyBoard.vue';
+@@ -1300,6 +1302,7 @@
+         { id: 'people', label: 'People', short: 'Friends + roles', icon: 'ri-team-line' },
+         { id: 'safety', label: 'Safety Intel', short: 'Shared warnings', icon: 'ri-shield-check-line' },
+         { id: 'approvals', label: 'Approvals', short: 'Staff queues', icon: 'ri-checkbox-multiple-line' },
++        { id: 'journal', label: 'World Journal', short: 'Clips + bookmarks', icon: 'ri-book-open-line' },
+         { id: 'system', label: 'System', short: 'Safety + updates', icon: 'ri-settings-3-line' }
+     ];
+     const visibleTabs = computed(() =>
+@@ -1353,6 +1356,7 @@
+         },
+         safety: { eyebrow: 'COMMUNITY AWARENESS', title: 'Safety Intel', description: 'Reviewed shared warnings for crashing, doxxing threats, harassment, malicious behavior, and other community risks.' },
+         approvals: { eyebrow: 'STAFF', title: 'Approvals', description: 'Photos, hub cards, role applications, VRChat checks and events waiting for a decision — same as Staff on underweb.cloud.' },
++        journal: { eyebrow: 'VRCHAT HISTORY', title: 'World Journal', description: 'Your Medal clips, world bookmarks, and notes.' },
+         system: { eyebrow: 'LOCAL CONTROL', title: 'System & Safety', description: 'Notifications, releases, local data boundaries, and the global disarm control.' }
+     };
+     const activePanelMeta = computed(() => {
+diff --git a/src/views/UnderWeb/UwxWorldJournal.vue b/src/views/UnderWeb/UwxWorldJournal.vue
+new file mode 100644
+index 0000000..8ee1271
+--- /dev/null
++++ b/src/views/UnderWeb/UwxWorldJournal.vue
+@@ -0,0 +1,124 @@
++<template>
++    <section class="uwx-card-wide space-y-4">
++        <p v-if="journal.settingsError" role="alert" class="text-sm text-destructive">{{ journal.settingsError }}</p>
++        <Card>
++            <CardHeader>
++                <CardTitle>Clip That</CardTitle>
++                <CardDescription>Use your Medal clip key while playing VRChat. UWX adds new local clips from your selected folder.</CardDescription>
++            </CardHeader>
++            <CardContent class="space-y-3">
++                <div class="flex flex-wrap items-center gap-2">
++                    <Button :disabled="!journal.ready" @click="journal.chooseFolder()">{{ journal.folder ? 'Change Medal folder' : 'Choose VRChat capture folder' }}</Button>
++                    <Button v-if="journal.folder" variant="ghost" @click="journal.setFolder('')">Disconnect</Button>
++                </div>
++                <p v-if="journal.folder" class="break-all text-sm text-muted-foreground">{{ journal.folder }}</p>
++                <p v-else class="text-sm text-muted-foreground">Choose the VRChat subfolder of your Medal capture folder so clips from other games stay out of your journal.</p>
++                <p v-if="journal.scanError" role="alert" class="text-sm text-destructive">{{ journal.scanError }}</p>
++                <ul v-if="visibleClips.length" class="divide-y">
++                    <li v-for="clip in visibleClips" :key="clip.path" class="flex items-center justify-between gap-3 py-2">
++                        <div class="min-w-0">
++                            <p class="break-words font-medium">{{ clip.name }}</p>
++                            <p class="text-xs text-muted-foreground">{{ clip.worldName || 'World unavailable' }}<template v-if="clip.eventName"> · {{ clip.eventName }}</template> · {{ formatDate(clip.createdAt) }}</p>
++                        </div>
++                        <Button size="sm" variant="outline" @click="revealClip(clip.path)">Show file</Button>
++                    </li>
++                </ul>
++                <p v-else class="text-sm text-muted-foreground">No clips in your journal yet.</p>
++            </CardContent>
++        </Card>
++
++        <Card>
++            <CardHeader>
++                <CardTitle>World Journal</CardTitle>
++                <CardDescription>Bookmark worlds, keep private notes, and find places you visited while UWX was open.</CardDescription>
++            </CardHeader>
++            <CardContent class="space-y-3">
++                <div class="flex flex-wrap items-center gap-2">
++                    <Button v-if="journal.currentWorld" size="sm" variant="outline" @click="editWorld(journal.currentWorld)">
++                        {{ journal.currentWorld.name }}
++                    </Button>
++                    <Input v-model="search" class="max-w-xs" aria-label="Search worlds and notes" placeholder="Search worlds and notes" />
++                    <label class="flex items-center gap-2 text-sm"><input v-model="bookmarksOnly" type="checkbox" /> Bookmarked</label>
++                </div>
++                <form v-if="selected" class="space-y-2 rounded-md border p-3" @submit.prevent="saveNote">
++                    <p class="font-medium">{{ selected.name }}</p>
++                    <label class="block text-sm">
++                        World note
++                        <textarea v-model="note" maxlength="1000" rows="3" class="mt-1 block w-full rounded-md border bg-background p-2" />
++                    </label>
++                    <div class="flex flex-wrap gap-2">
++                        <Button size="sm" type="submit">Save note</Button>
++                        <Button size="sm" type="button" variant="outline" @click="toggleBookmark(selected)">
++                            {{ journal.journal[selected.id]?.bookmarked ? 'Remove bookmark' : 'Bookmark' }}
++                        </Button>
++                        <Button size="sm" type="button" variant="ghost" @click="selected = null">Close</Button>
++                    </div>
++                </form>
++                <ul v-if="visibleWorlds.length" class="divide-y">
++                    <li v-for="world in visibleWorlds" :key="world.id" class="flex items-center justify-between gap-3 py-2">
++                        <div class="min-w-0">
++                            <button type="button" class="text-left font-medium hover:underline" @click="editWorld(world)">{{ world.name }}</button>
++                            <p v-if="world.joinedAt" class="text-xs text-muted-foreground">{{ formatDate(world.joinedAt) }}</p>
++                            <p v-if="world.note" class="truncate text-sm text-muted-foreground">{{ world.note }}</p>
++                        </div>
++                        <Button size="sm" variant="ghost" @click="showWorldDialog(world.id)">World details</Button>
++                    </li>
++                </ul>
++                <p v-else class="text-sm text-muted-foreground">No matching worlds yet.</p>
++            </CardContent>
++        </Card>
++    </section>
++</template>
++
++<script setup>
++    import { computed, ref } from 'vue';
++    import { toast } from 'vue-sonner';
++    import { Button } from '@/components/ui/button';
++    import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
++    import { Input } from '@/components/ui/input';
++    import { showWorldDialog } from '../../coordinators/worldCoordinator';
++    import { useUwxJournalStore } from '../../stores/uwxJournal';
++
++    const journal = useUwxJournalStore();
++    const search = ref('');
++    const bookmarksOnly = ref(false);
++    const selected = ref(null);
++    const note = ref('');
++    const formatDate = (time) => new Date(time).toLocaleString();
++    const visibleClips = computed(() => journal.clips.slice(0, 30));
++    const visibleWorlds = computed(() => {
++        const worlds = new Map();
++        for (const visit of journal.visits) {
++            if (!worlds.has(visit.worldId)) worlds.set(visit.worldId, { id: visit.worldId, name: visit.name, joinedAt: visit.joinedAt });
++        }
++        for (const [id, saved] of Object.entries(journal.journal)) {
++            worlds.set(id, { id, ...worlds.get(id), ...saved });
++        }
++        const query = search.value.trim().toLowerCase();
++        return [...worlds.values()].filter((world) =>
++            (!bookmarksOnly.value || world.bookmarked) && `${world.name} ${world.note || ''}`.toLowerCase().includes(query)
++        );
++    });
++
++    function editWorld(world) {
++        selected.value = world;
++        note.value = journal.journal[world.id]?.note || '';
++    }
++
++    function saveNote() {
++        journal.updateWorld(selected.value, { note: note.value.trim() });
++        selected.value = null;
++    }
++
++    function toggleBookmark(world) {
++        journal.updateWorld(world, { bookmarked: !journal.journal[world.id]?.bookmarked });
++    }
++
++    async function revealClip(path) {
++        try {
++            await AppApi.OpenFolderAndSelectItem(path, false);
++        } catch {
++            toast.error('Could not show this clip. It may have moved.');
++        }
++    }
++</script>
